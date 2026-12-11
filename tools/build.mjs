@@ -10,15 +10,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
-import { achievementSchemaDue, fitAchievementRecords, normalizeAchievementRecord, normalizeAchievementRecords } from './lib/achievements.mjs'
-import { buildManifest, LANGUAGES, MAX_MANIFEST_BYTES, parseSeedList, readExisting, stableStringify, writeDataset } from './lib/format.mjs'
-import { fetchJson, parseGenreNames, parseSchema, parseSteamSpyAll, parseSteamSpyPopularity, parseSteamSpyTags, parseStoreDetails, throttle, urls } from './lib/steam.mjs'
+import { dueAchievementLanguages, fitAchievementRecords, normalizeAchievementRecords, refreshAchievementSchema } from './lib/achievements.mjs'
+import { buildManifest, MAX_MANIFEST_BYTES, parseSeedList, readExisting, stableStringify, writeDataset } from './lib/format.mjs'
+import { fetchJson, parseGenreNames, parseSteamSpyAll, parseSteamSpyPopularity, parseSteamSpyTags, parseStoreDetails, throttle, urls } from './lib/steam.mjs'
 
 const DAY = 86_400
 const REFRESH_AFTER = 30 * DAY
 const MISSING_RETRY_AFTER = 90 * DAY
 const CANDIDATE_REFRESH_AFTER = 7 * DAY
 const ACHIEVEMENT_DEFERRED_RETRY_AFTER = 7 * DAY
+const ACHIEVEMENT_FAILED_RETRY_AFTER = DAY
 const MAX_CANDIDATE_PAGES = 40
 
 const { values: args } = parseArgs({
@@ -166,35 +167,6 @@ async function crawlApp(appId) {
   return true
 }
 
-async function crawlAchievements(appId) {
-  const languages = {}
-  const groups = {}
-  for (const language of LANGUAGES) {
-    await apiGate()
-    const { status, body } = await fetchJson(urls.schema(appId, language), { retries: 2 })
-    if (status === 403) {
-      throw new Error('achievement schema request was rejected')
-    }
-    const parsed = parseSchema(body, appId)
-    if (parsed) {
-      languages[language] = parsed.achievements
-      if (parsed.groups) {
-        groups[language] = parsed.groups
-      }
-    }
-  }
-  state.apps[appId] = { ...state.apps[appId], achievementsAt: now() }
-  if (Object.keys(languages).length) {
-    const record = normalizeAchievementRecord({ fetchedAt: now(), languages, ...(Object.keys(groups).length ? { groups } : {}) })
-    achievements.set(appId, record)
-    achievementTouched.set(appId, record)
-  }
-  else {
-    achievements.delete(appId)
-    achievementTouched.set(appId, null)
-  }
-}
-
 // ---------------------------------------------------------------- 主流程
 await refreshCandidates()
 const work = pickWork(candidateOrder())
@@ -218,29 +190,37 @@ for (const appId of work) {
 }
 
 const due = [...apps.entries()]
-  .filter(([appId, record]) => {
-    if (!record.achievements) {
-      return false
-    }
-    return achievementSchemaDue(state.apps[appId], now(), REFRESH_AFTER, ACHIEVEMENT_DEFERRED_RETRY_AFTER)
-  })
-  .map(([appId]) => appId)
+  .filter(([, record]) => record.achievements)
+  .map(([appId]) => [appId, dueAchievementLanguages(state.apps[appId], now(), REFRESH_AFTER, ACHIEVEMENT_DEFERRED_RETRY_AFTER, ACHIEVEMENT_FAILED_RETRY_AFTER)])
+  .filter(([, languages]) => languages.length)
   // seed.json 中的游戏优先，其余按上次抓取时间（最旧的优先）
-  .sort((a, b) => (seedIds.has(a) ? 0 : 1) - (seedIds.has(b) ? 0 : 1) || (state.apps[a]?.achievementsAt ?? 0) - (state.apps[b]?.achievementsAt ?? 0))
+  .sort(([a], [b]) => (seedIds.has(a) ? 0 : 1) - (seedIds.has(b) ? 0 : 1) || (state.apps[a]?.achievementsAt ?? 0) - (state.apps[b]?.achievementsAt ?? 0))
   .slice(0, achievementBudget)
 log(`fetching achievement schemas for ${due.length} apps`)
-for (const appId of due) {
+for (const [appId, languages] of due) {
   if (Date.now() > deadline) {
     break
   }
-  try {
-    await crawlAchievements(appId)
+  const previous = achievements.get(appId)
+  const result = await refreshAchievementSchema({
+    appId,
+    previous,
+    info: state.apps[appId],
+    languages,
+    now: now(),
+    fetchLanguage: async (language) => {
+      await apiGate()
+      return fetchJson(urls.schema(appId, language), { retries: 2 })
+    },
+    onFailure: (language, error) => log(`achievements failed (${language}): ${error.message}`),
+  })
+  state.apps[appId] = result.info
+  if (result.record !== previous) {
+    achievements.set(appId, result.record)
+    achievementTouched.set(appId, result.record)
   }
-  catch (error) {
-    log(`achievements failed: ${error.message}`)
-    if (error.message.includes('rejected')) {
-      break
-    }
+  if (result.rejected) {
+    break
   }
 }
 
@@ -248,7 +228,7 @@ const achievementFit = fitAchievementRecords({
   baseline: publishedAchievements,
   current: achievements,
   touched: achievementTouched,
-  priority: due,
+  priority: due.map(([appId]) => appId),
 })
 const deferredAchievements = new Set([...achievementFit.deferred, ...achievementFit.evicted])
 for (const appId of achievementTouched.keys()) {

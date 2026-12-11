@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { achievementSchemaDue, fitAchievementRecords, normalizeAchievementRecord } from '../tools/lib/achievements.mjs'
+import { dueAchievementLanguages, fitAchievementRecords, normalizeAchievementRecord, refreshAchievementSchema } from '../tools/lib/achievements.mjs'
 import { serializeShard } from '../tools/lib/format.mjs'
 
 function achievement(overrides = {}) {
@@ -75,12 +75,68 @@ test('keeps hidden true', () => {
   assert.equal(normalized.languages.english[0].hidden, true)
 })
 
-test('schedules deferred achievement schemas separately from regular refreshes', () => {
-  assert.equal(achievementSchemaDue(undefined, 1000, 100, 50), true)
-  assert.equal(achievementSchemaDue({ achievementsAt: 950 }, 1000, 100, 50), false)
-  assert.equal(achievementSchemaDue({ achievementsAt: 800 }, 1000, 100, 50), true)
-  assert.equal(achievementSchemaDue({ achievementsAt: 800, achievementDeferredAt: 950 }, 1000, 100, 50), false)
-  assert.equal(achievementSchemaDue({ achievementsAt: 950, achievementDeferredAt: 900 }, 1000, 100, 50), true)
+test('keeps legacy crawl state and shard-cap retries compatible', () => {
+  const due = info => dueAchievementLanguages(info, 1000, 100, 50, 10)
+  assert.deepEqual(due(undefined), ['english', 'schinese'])
+  assert.deepEqual(due({ achievementsAt: 950 }), [])
+  assert.deepEqual(due({ achievementsAt: 950, achievementDeferredAt: 950 }), [])
+  assert.deepEqual(due({ achievementsAt: 950, achievementDeferredAt: 900 }), ['english', 'schinese'])
+})
+
+test('retains the last successful schema per language and retries only the failed language', async () => {
+  const previous = {
+    fetchedAt: 100,
+    languages: { english: [achievement()], schinese: [achievement({ displayName: '赢家' })] },
+    groups: { schinese: [{ id: 2, name: '扩展' }] },
+  }
+  const newEnglish = { response: { achievements: [{ internal_name: 'WIN', localized_name: 'Victory' }] } }
+  const { record, info } = await refreshAchievementSchema({
+    appId: 570,
+    previous,
+    info: { achievementsAt: 100 },
+    languages: ['english', 'schinese'],
+    fetchLanguage: async language => language === 'english' ? { status: 200, body: newEnglish } : { status: 404 },
+    now: 300,
+    onFailure() {},
+  })
+  assert.equal(record.languages.english[0].displayName, 'Victory')
+  assert.deepEqual(record.languages.schinese, normalizeAchievementRecord(previous).languages.schinese)
+  assert.deepEqual(record.groups.schinese, previous.groups.schinese)
+  assert.deepEqual(dueAchievementLanguages(info, 310, 100, 50, 10), [])
+  assert.deepEqual(dueAchievementLanguages(info, 311, 100, 50, 10), ['schinese'])
+})
+
+test('keeps the original publication on failed or empty responses', async () => {
+  const previous = { fetchedAt: 100, languages: { english: [achievement()] } }
+  const result = await refreshAchievementSchema({
+    appId: 570,
+    previous,
+    info: { achievementsAt: 100 },
+    languages: ['english', 'schinese'],
+    fetchLanguage: async language => language === 'english'
+      ? { status: 404 }
+      : { status: 200, body: { response: { achievements: [] } } },
+    now: 300,
+    onFailure() {},
+  })
+  assert.equal(result.record, previous)
+  assert.deepEqual(dueAchievementLanguages(result.info, 311, 100, 50, 10), ['english', 'schinese'])
+})
+
+test('keeps the old Chinese fallback when updating a previously deduplicated schema', async () => {
+  const previous = { fetchedAt: 100, languages: { english: [achievement()] } }
+  const { record } = await refreshAchievementSchema({
+    appId: 570,
+    previous,
+    languages: ['english', 'schinese'],
+    fetchLanguage: async language => language === 'english'
+      ? { status: 200, body: { response: { achievements: [{ internal_name: 'WIN', localized_name: 'Victory' }] } } }
+      : { status: 403 },
+    now: 300,
+    onFailure() {},
+  })
+  assert.equal(record.languages.english[0].displayName, 'Victory')
+  assert.equal(record.languages.schinese[0].displayName, 'Winner')
 })
 
 test('defers a new schema that does not fit and keeps the rest publishable', () => {

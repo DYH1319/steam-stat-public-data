@@ -1,4 +1,5 @@
-import { MAX_SHARD_BYTES, serializeShard, shardOf, stableStringify } from './format.mjs'
+import { LANGUAGES, MAX_SHARD_BYTES, serializeShard, shardOf, stableStringify } from './format.mjs'
+import { parseSchema } from './steam.mjs'
 
 function sameJson(a, b) {
   if (a === undefined || b === undefined) {
@@ -35,11 +36,71 @@ export function normalizeAchievementRecords(records) {
   return new Map([...records].map(([appId, record]) => [appId, normalizeAchievementRecord(record)]))
 }
 
-export function achievementSchemaDue(info, now, refreshAfter, deferredRetryAfter) {
+export function dueAchievementLanguages(info, now, refreshAfter, deferredRetryAfter, failedRetryAfter) {
   if (info?.achievementDeferredAt) {
-    return now - info.achievementDeferredAt > deferredRetryAfter
+    return now - info.achievementDeferredAt > deferredRetryAfter ? LANGUAGES : []
   }
-  return now - (info?.achievementsAt ?? 0) > refreshAfter
+  return LANGUAGES.filter((language) => {
+    const attempt = info?.achievementLanguageAttempts?.[language]
+    const lastAttempt = attempt?.at ?? info?.achievementsAt ?? 0
+    return now - lastAttempt > (attempt?.failed ? failedRetryAfter : refreshAfter)
+  })
+}
+
+export async function refreshAchievementSchema({ appId, previous, info, languages, fetchLanguage, now, onFailure }) {
+  const attempts = { ...info?.achievementLanguageAttempts }
+  for (const language of LANGUAGES) {
+    attempts[language] ??= { at: info?.achievementsAt ?? 0 }
+  }
+  const record = { ...previous, languages: { ...previous?.languages }, groups: { ...previous?.groups } }
+  // 已发布的中文可能因为与英文相同而省略。更新英文前保留原来的中文回退。
+  if (!record.languages.schinese && record.languages.english) {
+    record.languages.schinese = record.languages.english
+    if (record.groups.english) {
+      record.groups.schinese ??= record.groups.english
+    }
+  }
+
+  let updated = false
+  let rejected = false
+  for (const language of languages) {
+    try {
+      const { status, body } = await fetchLanguage(language)
+      if (status === 403) {
+        rejected = true
+      }
+      const parsed = status === 200 ? parseSchema(body, appId) : null
+      if (!parsed) {
+        throw new Error(`achievement schema unavailable (HTTP ${status})`)
+      }
+      record.languages[language] = parsed.achievements
+      if (parsed.groups) {
+        record.groups[language] = parsed.groups
+      }
+      else {
+        delete record.groups[language]
+      }
+      attempts[language] = { at: now }
+      updated = true
+    }
+    catch (error) {
+      attempts[language] = { at: now, failed: true }
+      onFailure(language, error)
+      if (rejected) {
+        break
+      }
+    }
+  }
+
+  const nextInfo = { ...info, achievementsAt: now, achievementLanguageAttempts: attempts }
+  if (!updated) {
+    return { record: previous, info: nextInfo, rejected }
+  }
+  record.fetchedAt = now
+  if (!Object.keys(record.groups).length) {
+    delete record.groups
+  }
+  return { record: normalizeAchievementRecord(record), info: nextInfo, rejected }
 }
 
 function appsInShard(records, shard) {
